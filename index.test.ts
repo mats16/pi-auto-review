@@ -691,6 +691,32 @@ test("each verdict carries the reviewer's model and effort and the triage settin
 	assert.equal((await review(fakeCtx('{"outcome":"allow"}', []) as any, "bash", { command: "ls" })).setup?.triage, "off");
 });
 
+test("each verdict carries a trace for the host: the review's time and each request to a model, grouped as request, response, usage, and error", async () => {
+	const before = Date.now();
+	// The triage model clears it: its two requests, each with the answers as it sent them and its own tokens.
+	const clear = await triaged(async () => answers({ read: 0.9, others: 0.1 }));
+	const { startTime, endTime, calls } = clear.verdict.trace!;
+	assert.ok(before <= startTime && startTime <= endTime && endTime <= Date.now());
+	assert.deepEqual(calls.map((call) => [call.operation, call.request, call.usage, call.error]), Array(2).fill(["classify", { model: "system.ai.openjev-qwen35-4b" }, { input: 50, output: 0 }, undefined]));
+	assert.deepEqual(calls.map((call) => call.response), Array(2).fill({ answers: answers({ read: 0.9, others: 0.1 }) }));
+	for (const call of calls) assert.ok(startTime <= call.startTime && call.startTime <= call.endTime && call.endTime <= endTime);
+	// Left to the reviewer: its request follows, with the model, effort, stop reason and tokens as pi gave them.
+	const risky = (await triaged(async () => answers({ destroy: 1 }), {}, undefined, { effort: "low" })).verdict.trace!.calls;
+	assert.deepEqual(risky.map((call) => call.operation), ["classify", "classify", "review"]);
+	assert.deepEqual([risky[2].request, risky[2].response, risky[2].usage], [{ model: undefined, provider: undefined, effort: "low" }, { stopReason: "stop" }, { input: 10, output: 2 }]);
+	// The wire's own names stay: a bool's probability is its "noul".
+	const wire = (await triaged(async () => ({ ...answers({ read: 1 }), has_secret: { noul: 0.01 } }))).verdict.trace!.calls;
+	assert.deepEqual((wire[0].response!.answers as any).has_secret, { noul: 0.01 });
+	// A failed triage request says why, and has no answers.
+	const down = (await triaged(async () => { throw new Error("gateway down"); })).verdict.trace!.calls;
+	assert.deepEqual(down.map((call) => [call.operation, call.response?.answers, call.error?.message]), [["classify", undefined, "gateway down"], ["classify", undefined, "gateway down"], ["review", undefined, undefined]]);
+	// Each try of the reviewer is a call of its own; a failed one keeps its reason.
+	const retried = (await review(retryCtx([{ error: "503 Service Unavailable" }, JSON.stringify({ outcome: "allow" })]) as any, "bash", { command: "x" })).trace!.calls;
+	assert.deepEqual(retried.map((call) => [call.operation, call.response?.stopReason, call.error?.message]), [["review", "error", "Review failed: 503 Service Unavailable"], ["review", "stop", undefined]]);
+	// A call refused before any model was asked has no trace.
+	assert.equal((await review(fakeCtx("", []) as any, "bash", { command: "x".repeat(600_000) })).trace, undefined);
+});
+
 test("autoReview.log appends each review to pi-auto-review.jsonl: who decided, the triage answers, the reviewer's time and tokens", async () => {
 	const file = join(agentDir, "pi-auto-review.jsonl");
 	try {
