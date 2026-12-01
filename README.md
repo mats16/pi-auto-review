@@ -91,7 +91,7 @@ if (verdict.outcome !== "allow") block(verdict.reason); // also a failed or unre
 
 Each key the host sets wins over both the variable and `settings.json`, which is read again on every call. `triage` replaces `autoReview.triage` whole, so nothing of the user's (`tools`, `confidence`, ...) leaks into the host's, and is checked the same way: a setting it cannot use leaves the call to the reviewer, with `verdict.warning` saying why. Each call reads its own settings and changes no global state, so concurrent calls do not mix, the next call takes whatever the host passes then, and the host need not set `PI_AUTO_REVIEW_MODEL`. `{ triage: false }` beside `settings` sends the call to the reviewer even with a triage model on, as after a block. Everything else holds as for pi's own calls: a review that fails, times out, or cannot be read is a `deny` with risk `unknown`; a call too large to review is a `deny` with `tooLarge: true`, for the host to ask the user about; `critical` is denied. T3 Code's modes and the own-files rule are the handler's, not `review()`'s.
 
-`verdict.trace` says what the review did, for the host's own trace or log: its `startTime` and `endTime`, and `calls`, each request to a model in the order they began. Times are epoch milliseconds. A call is grouped as an OpenTelemetry GenAI span groups its attributes, and holds nothing of the transcript or the tool call:
+`verdict.trace` says what the review did, for the host's own trace or log: its `startTime` and `endTime`, and `calls`, each request to a model in the order they began. Times are epoch milliseconds. It is absent when no model was asked, and nothing in it changes after `review()` returns. A call is grouped as an OpenTelemetry GenAI span groups its attributes. No text a model or a server wrote is copied into it, so nothing of the transcript or the tool call reaches the host's telemetry through it; `answers` is the classifier's own response, whatever its endpoint sends:
 
 | Key of a call | Value |
 |---|---|
@@ -99,7 +99,7 @@ Each key the host sets wins over both the variable and `settings.json`, which is
 | `request` | `model`; for the reviewer also `provider` and `effort` |
 | `response` | `answers`, as the triage model sent them, or the reviewer's `stopReason`; absent when the request failed before any |
 | `usage` | Tokens as pi names them (`input`, `output`, and for the reviewer whatever else pi reports); absent when none were reported |
-| `error` | `message`, when the request failed or its answer could not be read |
+| `error` | `type`, when the request failed, as OpenTelemetry's `error.type`: an HTTP status (`503`), `aborted` (the session's abort or the deadline), `error` (the provider's), `unreadable_response`, `unfinished` (a triage request still out when its sibling failed and the review went on), or `_OTHER`. The words of the failure are in the verdict's `reason` and `warning` |
 | `startTime`, `endTime` | When the request began and ended |
 
 ### Read-only tools

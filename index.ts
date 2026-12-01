@@ -209,14 +209,18 @@ export interface Verdict {
 	tooLarge?: true;
 	/** The settings the review ran with, and who decided it, for /auto-review-report. */
 	setup?: { reviewer: string; effort: string; triage: string; by?: string };
-	/** What the review did, for a host's trace: the time it took and each request to a model, in the order they began. */
+	/**
+	 * What the review did, for a host's trace: the time it took and each request to a model, in the order they began.
+	 * Absent when no model was asked. It is final: nothing in it changes after review() returns.
+	 */
 	trace?: { startTime: number; endTime: number; calls: ModelCall[] };
 }
 
 /**
  * One request to a model during a review, grouped as an OpenTelemetry GenAI span groups its attributes: what was asked
  * (gen_ai.request.*), what came back (gen_ai.response.*), its tokens (gen_ai.usage.*), and its failure (error.*). Times
- * are epoch milliseconds. Nothing of the transcript or the call is in it.
+ * are epoch milliseconds. No text a model or a server wrote is copied into it, so nothing of the transcript or the tool
+ * call reaches a host's telemetry through it; `answers` is the classifier's own response, whatever its endpoint sends.
  */
 export interface ModelCall {
 	/** "classify" is one request to the triage model (a review sends two at once), "review" one try of the reviewer. */
@@ -226,7 +230,12 @@ export interface ModelCall {
 	response?: { answers?: Record<string, unknown>; stopReason?: string };
 	/** As pi names it: `input`, `output`, and for a reviewer whatever else pi reports (`cacheRead`, `cost`, ...). */
 	usage?: Usage;
-	error?: { message: string };
+	/**
+	 * Why the request failed, as OpenTelemetry's error.type: an HTTP status ("503"), "aborted" (the session's abort or
+	 * the deadline), "error" (the provider's), "unreadable_response", "unfinished" (the review went on without it), or
+	 * "_OTHER". The words of the failure are in the verdict's reason and warning.
+	 */
+	error?: { type: string };
 	startTime: number;
 	endTime: number;
 }
@@ -835,7 +844,8 @@ async function systemOne(model: string, endpoint: string, keySetting: string | u
 	const response = await fetch(endpoint, { method: "POST", headers, body: JSON.stringify({ model, state: context.state, questions }), signal, redirect: "error" });
 	// A rejected key may have expired before its time: the next call runs the command again.
 	if ((response.status === 401 || response.status === 403) && keySetting !== undefined && key !== undefined) forget(keySetting, key);
-	if (!response.ok) throw new Error(`System One returned ${response.status}: ${clip(await response.text(), 200)}`);
+	// The status goes with it, for the trace, which takes none of the server's words.
+	if (!response.ok) throw Object.assign(new Error(`System One returned ${response.status}: ${clip(await response.text(), 200)}`), { status: response.status });
 	const { answers, usage } = (await response.json()) as { answers?: Record<string, { noul?: number; probability?: number }>; usage?: { input_tokens?: unknown; output_tokens?: unknown } };
 	// Only for the log, so a usage without a token count (null, from some gateways) is left out, not a triage failure, as
 	// pi's own System One client leaves it out.
@@ -980,9 +990,15 @@ export async function review(ctx: ExtensionContext, toolName: string, input: unk
 	const record: { by?: string; triage?: object | string; reviewer?: Record<string, unknown> } = {};
 	const started = Date.now();
 	const calls: ModelCall[] = [];
+	// Copies, so a triage request still out when its sibling failed cannot change what the host was given.
+	const trace = (): Pick<Verdict, "trace"> => {
+		const endTime = Date.now();
+		if (calls.length === 0) return {};
+		return { trace: { startTime: started, endTime, calls: calls.map((call) => (call.endTime > 0 ? { ...call } : { ...call, endTime, error: { type: "unfinished" } })) } };
+	};
 	const done = (verdict: Verdict) => {
 		if (own.log === true) log(ctx, toolName, input, verdict, record, started);
-		return { ...verdict, setup: { ...setup, by: record.by }, trace: { startTime: started, endTime: Date.now(), calls } };
+		return { ...verdict, setup: { ...setup, by: record.by }, ...trace() };
 	};
 	if (model === undefined) return done(unreviewed(`Reviewer model not found (${spec ?? "none set, and no session model"}).`));
 	const lines = transcript(ctx.sessionManager.getBranch());
@@ -1011,7 +1027,8 @@ export async function review(ctx: ExtensionContext, toolName: string, input: unk
 					if (answer.usage !== undefined) call.usage = answer.usage;
 					return answer;
 				} catch (error) {
-					call.error = { message: clip(error instanceof Error ? error.message : String(error), MAX_LOG_FIELD_CHARS) };
+					const status = (error as { status?: unknown }).status;
+					call.error = { type: typeof status === "number" ? String(status) : signal.aborted ? "aborted" : "_OTHER" };
 					throw error;
 				} finally {
 					call.endTime = Date.now();
@@ -1047,7 +1064,7 @@ export async function review(ctx: ExtensionContext, toolName: string, input: unk
 			...tooLarge(`about ${tokens} tokens with the policy and transcript, over the ${Math.max(room, 0)} that ${setup.reviewer}'s ${model.contextWindow}-token window leaves after ${REVIEW_OUTPUT_TOKENS} for its answer`),
 			warning,
 			setup,
-			trace: { startTime: started, endTime: Date.now(), calls },
+			...trace(),
 		};
 	}
 	record.by = "reviewer";
@@ -1202,8 +1219,8 @@ async function reviewOnce(ctx: ExtensionContext, model: NonNullable<ExtensionCon
 	delete record.usage;
 	const call: ModelCall = { operation: "review", request: { model: model.id, provider: model.provider, effort: reasoning }, startTime: Date.now(), endTime: 0 };
 	calls.push(call);
-	const failed = (reason: string) => {
-		call.error = { message: clip(reason, MAX_LOG_FIELD_CHARS) };
+	const failed = (type: string, reason: string) => {
+		call.error = { type };
 		return unreviewed(reason);
 	};
 	try {
@@ -1229,12 +1246,12 @@ async function reviewOnce(ctx: ExtensionContext, model: NonNullable<ExtensionCon
 		call.response = { stopReason: response.stopReason };
 		if (response.usage !== undefined) call.usage = response.usage as Usage;
 		if (response.stopReason === "error" || response.stopReason === "aborted") {
-			return failed(`Review failed: ${response.errorMessage ?? response.stopReason}`);
+			return failed(response.stopReason, `Review failed: ${response.errorMessage ?? response.stopReason}`);
 		}
 		const text = response.content.flatMap((c) => (c.type === "text" ? [c.text] : [])).join("\n");
-		return parseVerdict(text) ?? failed(`Unreadable review: ${clip(text, 200)}`);
+		return parseVerdict(text) ?? failed("unreadable_response", `Unreadable review: ${clip(text, 200)}`);
 	} catch (error) {
-		return failed(`Review failed: ${error instanceof Error ? error.message : String(error)}`);
+		return failed(signal.aborted ? "aborted" : "_OTHER", `Review failed: ${error instanceof Error ? error.message : String(error)}`);
 	} finally {
 		call.endTime = Date.now();
 	}
