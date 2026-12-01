@@ -219,14 +219,15 @@ export interface Verdict {
 /**
  * One request to a model during a review, grouped as an OpenTelemetry GenAI span groups its attributes: what was asked
  * (gen_ai.request.*), what came back (gen_ai.response.*), its tokens (gen_ai.usage.*), and its failure (error.*). Times
- * are epoch milliseconds. No text a model or a server wrote is copied into it, so nothing of the transcript or the tool
- * call reaches a host's telemetry through it; `answers` is the classifier's own response, whatever its endpoint sends.
+ * are epoch milliseconds. An error is a category, never the failure's words. `answers` is whatever the classifier's
+ * endpoint sent, unchecked, so it can hold text of the request (the user's messages, the tool call): a host exports it
+ * only from an endpoint it trusts, or leaves it out.
  */
 export interface ModelCall {
 	/** "classify" is one request to the triage model (a review sends two at once), "review" one try of the reviewer. */
 	operation: "classify" | "review";
 	request: { model: string; provider?: string; effort?: string };
-	/** The classifier's answers as it sent them, or the reviewer's stop reason. */
+	/** The classifier's answers as it sent them, which can hold text of the request, or the reviewer's stop reason. */
 	response?: { answers?: Record<string, unknown>; stopReason?: string };
 	/** As pi names it: `input`, `output`, and for a reviewer whatever else pi reports (`cacheRead`, `cost`, ...). */
 	usage?: Usage;
@@ -1027,7 +1028,8 @@ export async function review(ctx: ExtensionContext, toolName: string, input: unk
 					if (answer.usage !== undefined) call.usage = answer.usage;
 					return answer;
 				} catch (error) {
-					const status = (error as { status?: unknown }).status;
+					// fetch rejects with the abort's reason, which can be null.
+					const status = (error as { status?: unknown } | null)?.status;
 					call.error = { type: typeof status === "number" ? String(status) : signal.aborted ? "aborted" : "_OTHER" };
 					throw error;
 				} finally {

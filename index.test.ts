@@ -738,6 +738,10 @@ test("each verdict carries a trace for the host: the review's time and each requ
 		globalThis.fetch = realFetch;
 		rmSync(join(agentDir, "settings.json"));
 	}
+	// An abort whose reason is null, which fetch rejects with as is, is still "aborted".
+	const abort = new AbortController();
+	const aborted = (await triaged(async () => { abort.abort(null); throw null; }, {}, abort.signal)).verdict;
+	assert.deepEqual([aborted.reason, aborted.trace!.calls[0].error], ["Review failed: aborted", { type: "aborted" }]);
 	// Triage ran before the reviewer's window refused the request: its calls are kept.
 	const small: any = fakeCtx("", []);
 	small.model = { contextWindow: 20_000 };
