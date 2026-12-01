@@ -91,6 +91,17 @@ if (verdict.outcome !== "allow") block(verdict.reason); // also a failed or unre
 
 Each key the host sets wins over both the variable and `settings.json`, which is read again on every call. `triage` replaces `autoReview.triage` whole, so nothing of the user's (`tools`, `confidence`, ...) leaks into the host's, and is checked the same way: a setting it cannot use leaves the call to the reviewer, with `verdict.warning` saying why. Each call reads its own settings and changes no global state, so concurrent calls do not mix, the next call takes whatever the host passes then, and the host need not set `PI_AUTO_REVIEW_MODEL`. `{ triage: false }` beside `settings` sends the call to the reviewer even with a triage model on, as after a block. Everything else holds as for pi's own calls: a review that fails, times out, or cannot be read is a `deny` with risk `unknown`; a call too large to review is a `deny` with `tooLarge: true`, for the host to ask the user about; `critical` is denied. T3 Code's modes and the own-files rule are the handler's, not `review()`'s.
 
+`verdict.trace` says what the review did, for the host's own trace or log: its `startTime` and `endTime`, and `calls`, each request to a model in the order they began. Times are epoch milliseconds. It is absent when no model was asked, and nothing in it changes after `review()` returns. A call is grouped as an OpenTelemetry GenAI span groups its attributes. An `error` is a category, never the failure's words. `answers` is whatever the triage model's endpoint sent, unchecked, so it can hold text of the request (the user's messages, the tool call): export it only from an endpoint you trust, or leave it out.
+
+| Key of a call | Value |
+|---|---|
+| `operation` | `classify`, one request to the triage model (a review sends two at once), or `review`, one try of the reviewer |
+| `request` | `model`; for the reviewer also `provider` and `effort` |
+| `response` | `answers`, as the triage model sent them (see above), or the reviewer's `stopReason`; absent when the request failed before any |
+| `usage` | Tokens as pi names them (`input`, `output`, and for the reviewer whatever else pi reports); absent when none were reported |
+| `error` | `type`, when the request failed, as OpenTelemetry's `error.type`: an HTTP status (`503`), `aborted` (the session's abort or the deadline), `error` (the provider's), `unreadable_response`, `unfinished` (a triage request still out when its sibling failed and the review went on), or `_OTHER`. The words of the failure are in the verdict's `reason` and `warning` |
+| `startTime`, `endTime` | When the request began and ended |
+
 ### Read-only tools
 
 A tool whose server annotates it `readOnlyHint` runs without review. Some do not pass that on: T3 Code's pi bridge drops it, so its status checks and lists (`t3_thread_wait`, `t3_worktree_status`, ...) are reviewed, each costing a review's wait. Name such tools in `autoReview.readOnlyTools`, and they run like `read`:
